@@ -399,3 +399,94 @@ func TestGNodeB_checkSecurityPolicy_EnforcesAllowedRegistries(t *testing.T) {
 		t.Fatalf("allowed-registry image should pass, got %v", err)
 	}
 }
+
+func findCondition(conds []metav1.Condition, condType string) *metav1.Condition {
+	for i := range conds {
+		if conds[i].Type == condType {
+			return &conds[i]
+		}
+	}
+	return nil
+}
+
+// The GNodeB must publish a Ready condition reflecting its Deployment's actual
+// readiness. GNodeBStatus.Conditions is declared in the CRD and was never written
+// (ranpipeline and security populate theirs via setCondition; GNodeB did not), so
+// kubectl wait --for=condition=Ready and Argo/Flux health checks -- all of which read
+// .status.conditions -- block to timeout against a never-written list instead of reading
+// a state. This is the sibling of the ReadyReplicas fix (0c7da41): the controller already
+// derived readiness from the Deployment, it just never published it as a condition.
+//
+// The two subtests are a matched pair. The 0/2 probe (Ready=False) is the catching one:
+// it goes red both when the condition is never written (naming the missing "Ready" type,
+// not "the list is empty") and when the Status is hardcoded to True regardless of phase.
+// The 2/2 probe (Ready=True) is the deliberately-green sibling: under that same
+// hardcode-True mutation it stays green (True==True), which is what proves the catching
+// probe tests the derivation from phase and not merely that a "Ready" condition appears.
+func TestGNodeBReconcile_PublishesReadyCondition(t *testing.T) {
+	scheme := gnbScheme(t)
+	newGNB := func(name string, replicas int32) *ranv1alpha1.GNodeB {
+		return &ranv1alpha1.GNodeB{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec:       ranv1alpha1.GNodeBSpec{Image: "nvcr.io/nvidia/aerial/aerial-ran:24.3", Replicas: replicas},
+		}
+	}
+	withContainer := appsv1.DeploymentSpec{
+		Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "aerial-ran", Image: "old"}}},
+		},
+	}
+	coldDeploy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "cold-ran", Namespace: "default"},
+		Spec:       withContainer,
+		Status:     appsv1.DeploymentStatus{ReadyReplicas: 0},
+	}
+	hotDeploy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "hot-ran", Namespace: "default"},
+		Spec:       withContainer,
+		Status:     appsv1.DeploymentStatus{ReadyReplicas: 2},
+	}
+	cold := newGNB("cold", 2)
+	hot := newGNB("hot", 2)
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(cold, hot, coldDeploy, hotDeploy).
+		WithStatusSubresource(cold, hot).Build()
+	r := &GNodeBReconciler{Client: c, Scheme: scheme}
+
+	readyConditionAfterReconcile := func(t *testing.T, name string) *metav1.Condition {
+		t.Helper()
+		if _, err := r.Reconcile(context.Background(), reconcile.Request{
+			NamespacedName: types.NamespacedName{Name: name, Namespace: "default"},
+		}); err != nil {
+			t.Fatalf("reconcile %s: %v", name, err)
+		}
+		got := &ranv1alpha1.GNodeB{}
+		if err := c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, got); err != nil {
+			t.Fatalf("get gnb %s: %v", name, err)
+		}
+		cond := findCondition(got.Status.Conditions, "Ready")
+		if cond == nil {
+			t.Fatalf("GNodeB %q has no \"Ready\" condition: kubectl wait --for=condition=Ready and Argo/Flux read .status.conditions and block to timeout against a never-written list", name)
+		}
+		return cond
+	}
+
+	// Catching probe: a 0/2 cell must report Ready=False. Red when the write is
+	// removed (no "Ready" condition) and red when Status is hardcoded True.
+	t.Run("cold_0of2_ready_is_False", func(t *testing.T) {
+		cond := readyConditionAfterReconcile(t, "cold")
+		if cond.Status != metav1.ConditionFalse {
+			t.Fatalf("Ready = %q on a 0/2 GNodeB, want False — a cell with no ready replicas must not read Ready (a hardcoded Ready=True would report a cold cell healthy)", cond.Status)
+		}
+	})
+
+	// Deliberately-green sibling: a 2/2 cell reports Ready=True. Stays green under the
+	// hardcode-Ready=True mutation, so a failure of the catching probe alone proves the
+	// condition tracks phase rather than that a "Ready" literal is present.
+	t.Run("hot_2of2_ready_is_True", func(t *testing.T) {
+		cond := readyConditionAfterReconcile(t, "hot")
+		if cond.Status != metav1.ConditionTrue {
+			t.Fatalf("Ready = %q on a 2/2 GNodeB, want True", cond.Status)
+		}
+	})
+}

@@ -87,6 +87,32 @@ func (r *GNodeBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// running -- declared, surfaced to operators, and never written. It is the observed
 	// count, not gnb.Spec.Replicas (the desired count), so it reads correctly mid-rollout.
 	gnb.Status.ReadyReplicas = deploy.Status.ReadyReplicas
+	// Publish a Ready condition. kubectl wait --for=condition=Ready and GitOps health
+	// checks (Argo/Flux read .status.conditions) evaluate against this list; declared in
+	// the CRD but never written, it makes every one of them block to timeout instead of
+	// reading a state. This is the sibling of the ReadyReplicas fix (0c7da41) one field
+	// up: the controller already computed readiness from the Deployment, it just never
+	// published it as a condition. Derived from that same phase, and written through the
+	// same setCondition helper ranpipeline_controller.go already uses for its own Ready
+	// condition. A single Ready condition is the mechanical population of a computable
+	// field; which richer conditions (Progressing/Available) to also carry would be a
+	// posture choice, and this does not take one.
+	readyStatus := metav1.ConditionFalse
+	reason := "RolloutInProgress"
+	switch phase {
+	case "Running":
+		readyStatus = metav1.ConditionTrue
+		reason = "AllReplicasReady"
+	case "Failed":
+		reason = "ProgressDeadlineExceeded"
+	}
+	setCondition(&gnb.Status.Conditions, metav1.Condition{
+		Type:               "Ready",
+		Status:             readyStatus,
+		Reason:             reason,
+		Message:            fmt.Sprintf("%d/%d replicas ready", deploy.Status.ReadyReplicas, gnb.Spec.Replicas),
+		LastTransitionTime: metav1.Now(),
+	})
 	if err := r.Status().Update(ctx, gnb); err != nil {
 		return ctrl.Result{}, err
 	}
