@@ -76,6 +76,53 @@ func TestRANPipelineReconciler_BuildJob(t *testing.T) {
 	}
 }
 
+// TestRANPipelineJob_SchedulesOnRequestedGPUType pins Resources.GPUType to the pipeline
+// Job's nodeSelector. GPUType was declared and settable — TestRANPipelineReconciler_BuildJob
+// above even sets it to "A100" — but nothing read it, so the Job carried no GPU-model
+// constraint and a pipeline requesting a specific model could land on any GPU node. buildJob
+// now mirrors the GNodeB controller's nvidia.com/gpu.product convention. The non-default
+// subtest is the catching one; the empty-GPUType subtest is deliberately green — it asserts
+// the no-constraint behavior that existed before the fix and must survive a hardcode-restore
+// of the wiring to no nodeSelector, so a green there proves the catching subtest tests
+// DERIVATION from the field, not the mere presence of a nodeSelector.
+func TestRANPipelineJob_SchedulesOnRequestedGPUType(t *testing.T) {
+	r := &RANPipelineReconciler{}
+	gnb := &ranv1alpha1.GNodeB{
+		ObjectMeta: metav1.ObjectMeta{Name: "gnb-sched", Namespace: "default"},
+		Spec:       ranv1alpha1.GNodeBSpec{PHYConfig: ranv1alpha1.PHYConfig{Band: "n78"}},
+	}
+
+	t.Run("requested_gpu_type_pins_product_selector", func(t *testing.T) {
+		pipeline := &ranv1alpha1.RANPipeline{
+			ObjectMeta: metav1.ObjectMeta{Name: "pipe-h100", Namespace: "default"},
+			Spec: ranv1alpha1.RANPipelineSpec{
+				Image:     "nvcr.io/nvidia/aerial/aerial-framework:24.3",
+				GNodeBRef: "gnb-sched",
+				Resources: ranv1alpha1.PipelineResources{GPUCount: 1, MemoryMi: 2048, CPUCores: 2, GPUType: "H100"},
+			},
+		}
+		sel := r.buildJob(pipeline, gnb).Spec.Template.Spec.NodeSelector
+		if got := sel["nvidia.com/gpu.product"]; got != "H100" {
+			t.Fatalf("pipeline requested GPUType H100 but Job nodeSelector nvidia.com/gpu.product = %q; GPUType is not wired into scheduling", got)
+		}
+	})
+
+	t.Run("empty_gpu_type_imposes_no_product_constraint", func(t *testing.T) {
+		pipeline := &ranv1alpha1.RANPipeline{
+			ObjectMeta: metav1.ObjectMeta{Name: "pipe-any", Namespace: "default"},
+			Spec: ranv1alpha1.RANPipelineSpec{
+				Image:     "nvcr.io/nvidia/aerial/aerial-framework:24.3",
+				GNodeBRef: "gnb-sched",
+				Resources: ranv1alpha1.PipelineResources{GPUCount: 1, MemoryMi: 2048, CPUCores: 2}, // GPUType unset
+			},
+		}
+		sel := r.buildJob(pipeline, gnb).Spec.Template.Spec.NodeSelector
+		if got, ok := sel["nvidia.com/gpu.product"]; ok {
+			t.Fatalf("empty GPUType must impose no GPU-model constraint, but nodeSelector has nvidia.com/gpu.product = %q", got)
+		}
+	})
+}
+
 func TestRANPipelineReconciler_Labels(t *testing.T) {
 	r := &RANPipelineReconciler{}
 

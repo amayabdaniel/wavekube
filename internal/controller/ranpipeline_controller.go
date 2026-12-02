@@ -191,6 +191,7 @@ func (r *RANPipelineReconciler) buildJob(pipeline *ranv1alpha1.RANPipeline, gnb 
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyOnFailure,
+					NodeSelector:  pipelineGPUNodeSelector(pipeline.Spec.Resources.GPUType),
 					Containers: []corev1.Container{
 						{
 							Name:  "aerial-pipeline",
@@ -234,6 +235,24 @@ func (r *RANPipelineReconciler) buildJob(pipeline *ranv1alpha1.RANPipeline, gnb 
 			},
 		},
 	}
+}
+
+// pipelineGPUNodeSelector constrains the pipeline Job to the GPU model the operator
+// requested in Resources.GPUType, keyed on the same nvidia.com/gpu.product label the
+// GNodeB controller's buildNodeSelector uses. GPUType was declared and settable but
+// nothing read it, so the Job carried no GPU-model constraint and a pipeline asking for
+// "H100" could be scheduled onto any GPU node — the Job requests only the generic
+// nvidia.com/gpu resource. An empty GPUType returns a nil selector, preserving the exact
+// scheduling every existing pipeline has today: the fix adds a constraint only when one
+// was asked for. GNodeB's buildNodeSelector also pins nvidia.com/gpu.present=true
+// unconditionally; that is deliberately NOT mirrored here, because adding it would newly
+// constrain every GPUType-less pipeline to the GFD label and change scheduling for
+// workloads this fix is not about.
+func pipelineGPUNodeSelector(gpuType string) map[string]string {
+	if gpuType == "" {
+		return nil
+	}
+	return map[string]string{"nvidia.com/gpu.product": gpuType}
 }
 
 func setCondition(conditions *[]metav1.Condition, condition metav1.Condition) {
