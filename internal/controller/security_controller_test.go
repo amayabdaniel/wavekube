@@ -2,11 +2,49 @@ package controller
 
 import (
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	ranv1alpha1 "github.com/amayabdaniel/wavekube/api/v1alpha1"
 )
+
+// TestSecurityPolicy_ViolationCarriesTimestamp pins SecurityViolation.Timestamp, which the
+// CRD declares and serves (kubectl explain gnodeb documents status.violations[].timestamp)
+// but no code populated -- every violation reached operators with an empty timestamp,
+// undateable and unsortable. auditGNodeB now stamps the audit instant in RFC3339. The
+// assertion is by PROPERTY -- non-empty AND parseable as RFC3339 -- not a fixed value, so it
+// is immune to the wall clock: it fails only if the field is dropped (empty) or written in a
+// non-RFC3339 shape. These are two independent guards: the non-empty check catches a dropped
+// write, the parse check catches a wrong format. The existing audit tests assert Rule and
+// Severity but never Timestamp -- this is the field they left unpinned.
+func TestSecurityPolicy_ViolationCarriesTimestamp(t *testing.T) {
+	r := &RANSecurityPolicyReconciler{}
+	policy := &ranv1alpha1.RANSecurityPolicy{
+		Spec: ranv1alpha1.RANSecurityPolicySpec{
+			AllowedRegistries: []string{"nvcr.io/nvidia/aerial/"},
+		},
+	}
+	gnb := &ranv1alpha1.GNodeB{
+		ObjectMeta: metav1.ObjectMeta{Name: "ts-gnb"},
+		Spec: ranv1alpha1.GNodeBSpec{
+			Image:             "docker.io/malicious/ran:latest", // not an allowed registry -> 1 violation
+			SecurityPolicyRef: "test-policy",
+		},
+	}
+
+	violations := r.auditGNodeB(gnb, policy)
+	if len(violations) != 1 {
+		t.Fatalf("expected 1 violation, got %d: %v", len(violations), violations)
+	}
+	ts := violations[0].Timestamp
+	if ts == "" {
+		t.Fatalf("SecurityViolation.Timestamp is empty: the field is declared and served in the CRD but never populated")
+	}
+	if _, err := time.Parse(time.RFC3339, ts); err != nil {
+		t.Fatalf("SecurityViolation.Timestamp %q is not RFC3339: %v", ts, err)
+	}
+}
 
 func TestSecurityPolicy_AuditAllowedRegistries(t *testing.T) {
 	r := &RANSecurityPolicyReconciler{}

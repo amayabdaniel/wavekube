@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -177,6 +178,15 @@ func (r *RANSecurityPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 func (r *RANSecurityPolicyReconciler) auditGNodeB(gnb *ranv1alpha1.GNodeB, policy *ranv1alpha1.RANSecurityPolicy) []ranv1alpha1.SecurityViolation {
 	var violations []ranv1alpha1.SecurityViolation
 
+	// One detection instant for every violation this audit produces, in the RFC3339
+	// form Kubernetes uses for string timestamps. SecurityViolation.Timestamp was
+	// declared and served in the CRD (kubectl explain documents it) but no code set it,
+	// so every violation reached operators with an empty timestamp -- undateable and
+	// unsortable. The controller builds each violation synchronously here, so the audit
+	// time is known without any external source; this is a dropped write, not a deferred
+	// field like GPUStatus/Metrics (which need DCGM/KPM telemetry that does not exist yet).
+	detectedAt := time.Now().UTC().Format(time.RFC3339)
+
 	// Check image against allowed registries
 	if len(policy.Spec.AllowedRegistries) > 0 {
 		allowed := false
@@ -192,6 +202,7 @@ func (r *RANSecurityPolicyReconciler) auditGNodeB(gnb *ranv1alpha1.GNodeB, polic
 				Rule:       "AllowedRegistries",
 				Severity:   "Critical",
 				Message:    fmt.Sprintf("Image %q not from allowed registry", gnb.Spec.Image),
+				Timestamp:  detectedAt,
 			})
 		}
 	}
@@ -203,6 +214,7 @@ func (r *RANSecurityPolicyReconciler) auditGNodeB(gnb *ranv1alpha1.GNodeB, polic
 			Rule:       "SecurityPolicyRef",
 			Severity:   "Warning",
 			Message:    "GNodeB has no security policy reference",
+			Timestamp:  detectedAt,
 		})
 	}
 
