@@ -1,4 +1,4 @@
-FROM golang:1.22 AS builder
+FROM golang:1.26.1 AS builder
 # TARGETARCH is provided automatically by BuildKit (e.g. amd64, arm64).
 # Defaults to amd64 for plain `docker build` without buildx.
 ARG TARGETARCH=amd64
