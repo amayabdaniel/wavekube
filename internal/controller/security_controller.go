@@ -56,11 +56,17 @@ func (r *RANSecurityPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		violations = append(violations, v...)
 	}
 
+	// The isolation NetworkPolicy's fronthaul peers are derived from the GNodeBs'
+	// declared midhaul/backhaul CIDRs. Resolved once here, from the same list the
+	// audit just walked, so the policy that gets applied and the violations that get
+	// reported describe the same set of objects.
+	peers := collectFronthaulPeers(gnbList.Items)
+
 	// Reconcile the requested enforcement controls, collecting failures so status
 	// reflects whether they were ACTUALLY applied — not just that we tried.
 	var enforceErrs []string
 	if policy.Spec.NetworkIsolation {
-		op, err := r.reconcileNetworkPolicies(ctx, policy)
+		op, err := r.reconcileNetworkPolicies(ctx, policy, peers)
 		if err != nil {
 			logger.Error(err, "Failed to reconcile network policies")
 			enforceErrs = append(enforceErrs, "network isolation: "+err.Error())
@@ -75,11 +81,15 @@ func (r *RANSecurityPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Re
 				reason, npMsg = "DriftCorrected", "Reverted out-of-band changes to the isolation NetworkPolicy"
 				logger.Info("corrected NetworkPolicy drift", "policy", policy.Name)
 			}
+			// The peer mode rides on this condition because the NetworkPolicy alone
+			// cannot tell an operator WHY it looks the way it does: an absent `from`
+			// list and an omitted rule are both silences, and only one of them means
+			// "your CIDRs did not parse".
 			setCondition(&policy.Status.Conditions, metav1.Condition{
 				Type:               "NetworkPolicyReconciled",
 				Status:             metav1.ConditionTrue,
 				Reason:             reason,
-				Message:            npMsg,
+				Message:            npMsg + " — " + peers.Describe(),
 				LastTransitionTime: metav1.Now(),
 			})
 		}
@@ -215,6 +225,46 @@ func (r *RANSecurityPolicyReconciler) auditGNodeB(gnb *ranv1alpha1.GNodeB, polic
 		})
 	}
 
+	// midhaulCIDR / backhaulCIDR became load-bearing when reconcileNetworkPolicies
+	// started turning them into ipBlock peers. A value that does not parse is
+	// therefore no longer cosmetic: collectFronthaulPeers drops it, and dropping it
+	// narrows the policy -- so the only place an operator can learn their CIDR was
+	// discarded is here.
+	//
+	// Gated on NetworkIsolation deliberately. Without it no NetworkPolicy is
+	// created, the CIDRs feed nothing, and reporting a violation against a value
+	// with no effect would be noise. The gate is also why this check is in the
+	// audit rather than in a webhook: it fires exactly when the field is read.
+	if policy.Spec.NetworkIsolation {
+		for _, f := range networkCIDRFields(gnb) {
+			if strings.TrimSpace(f.Raw) == "" {
+				continue
+			}
+			canonical, err := normalizeCIDR(f.Raw)
+			if err != nil {
+				violations = append(violations, ranv1alpha1.SecurityViolation{
+					GNodeBName: gnb.Name,
+					Rule:       "NetworkCIDR",
+					Severity:   "Critical",
+					Message: fmt.Sprintf("%s %q is not a valid CIDR (%v); it is excluded from the fronthaul NetworkPolicy peers, so traffic from that network is denied",
+						f.Field, f.Raw, err),
+					Timestamp: detectedAt,
+				})
+				continue
+			}
+			if isAllAddresses(canonical) {
+				violations = append(violations, ranv1alpha1.SecurityViolation{
+					GNodeBName: gnb.Name,
+					Rule:       "NetworkCIDR",
+					Severity:   "Warning",
+					Message: fmt.Sprintf("%s %q covers every address, so the fronthaul NetworkPolicy restricts nothing on 44000/UDP",
+						f.Field, f.Raw),
+					Timestamp: detectedAt,
+				})
+			}
+		}
+	}
+
 	return violations
 }
 
@@ -252,10 +302,26 @@ func unenforceableControls(spec ranv1alpha1.RANSecurityPolicySpec) []string {
 // NetworkPolicy. Both create and drift-correction reconcile against it, so an NP
 // that was edited to be more permissive is restored, not just recreated when
 // deleted.
-func desiredFronthaulPolicySpec() networkingv1.NetworkPolicySpec {
+//
+// The fronthaul rules take their peers from the GNodeBs' declared midhaul/backhaul
+// CIDRs (see collectFronthaulPeers). Before that wiring existed, these rules
+// carried ports with no `from`/`to`, which in NetworkPolicy semantics means every
+// source and destination -- the CR declared the CIDRs, the CRD served them, and
+// nothing read them. The metrics-ingress and DNS-egress rules are independent of
+// the peer set and are identical in all three modes.
+func desiredFronthaulPolicySpec(peers fronthaulPeers) networkingv1.NetworkPolicySpec {
 	fronthaulPort := intstr.FromInt(44000) // eCPRI default port
 	proto := corev1.ProtocolUDP
-	return networkingv1.NetworkPolicySpec{
+	ecpriPorts := []networkingv1.NetworkPolicyPort{{Port: &fronthaulPort, Protocol: &proto}}
+
+	metricsIngress := networkingv1.NetworkPolicyIngressRule{
+		Ports: []networkingv1.NetworkPolicyPort{{Port: &intstr.IntOrString{Type: intstr.Int, IntVal: 9090}, Protocol: protocolPtr(corev1.ProtocolTCP)}},
+	}
+	dnsEgress := networkingv1.NetworkPolicyEgressRule{
+		Ports: []networkingv1.NetworkPolicyPort{{Port: &intstr.IntOrString{Type: intstr.Int, IntVal: 53}, Protocol: protocolPtr(corev1.ProtocolUDP)}},
+	}
+
+	spec := networkingv1.NetworkPolicySpec{
 		PodSelector: metav1.LabelSelector{
 			MatchLabels: map[string]string{"app.kubernetes.io/name": "gnodeb"},
 		},
@@ -263,21 +329,57 @@ func desiredFronthaulPolicySpec() networkingv1.NetworkPolicySpec {
 			networkingv1.PolicyTypeIngress,
 			networkingv1.PolicyTypeEgress,
 		},
-		Ingress: []networkingv1.NetworkPolicyIngressRule{
-			{Ports: []networkingv1.NetworkPolicyPort{{Port: &fronthaulPort, Protocol: &proto}}},                                                               // fronthaul eCPRI
-			{Ports: []networkingv1.NetworkPolicyPort{{Port: &intstr.IntOrString{Type: intstr.Int, IntVal: 9090}, Protocol: protocolPtr(corev1.ProtocolTCP)}}}, // metrics
-		},
-		Egress: []networkingv1.NetworkPolicyEgressRule{
-			{Ports: []networkingv1.NetworkPolicyPort{{Port: &intstr.IntOrString{Type: intstr.Int, IntVal: 53}, Protocol: protocolPtr(corev1.ProtocolUDP)}}}, // DNS
-			{Ports: []networkingv1.NetworkPolicyPort{{Port: &fronthaulPort, Protocol: &proto}}},                                                             // fronthaul eCPRI egress
-		},
 	}
+
+	switch peers.Mode {
+	case peerModeDenied:
+		// Declared and unusable. Omitting the rules denies 44000/UDP; emitting them
+		// with an empty peer list would ALLOW every source, which is the opposite of
+		// what the operator asked for and indistinguishable from a deliberate choice
+		// when read back with kubectl.
+		spec.Ingress = []networkingv1.NetworkPolicyIngressRule{metricsIngress}
+		spec.Egress = []networkingv1.NetworkPolicyEgressRule{dnsEgress}
+	case peerModeRestricted:
+		blocks := ipBlockPeers(peers.CIDRs)
+		spec.Ingress = []networkingv1.NetworkPolicyIngressRule{
+			{Ports: ecpriPorts, From: blocks}, // fronthaul eCPRI, declared peers only
+			metricsIngress,
+		}
+		spec.Egress = []networkingv1.NetworkPolicyEgressRule{
+			dnsEgress,
+			{Ports: ecpriPorts, To: blocks}, // fronthaul eCPRI egress, declared peers only
+		}
+	default:
+		spec.Ingress = []networkingv1.NetworkPolicyIngressRule{
+			{Ports: ecpriPorts}, // fronthaul eCPRI, all sources (no CIDR declared)
+			metricsIngress,
+		}
+		spec.Egress = []networkingv1.NetworkPolicyEgressRule{
+			dnsEgress,
+			{Ports: ecpriPorts}, // fronthaul eCPRI egress, all destinations
+		}
+	}
+	return spec
+}
+
+// ipBlockPeers builds one peer per CIDR. Each peer is its own NetworkPolicyPeer:
+// the fields of a single peer are ANDed, so folding several CIDRs into one object
+// is not expressible, while separate peers in the list are ORed, which is what
+// "any of these networks" means.
+func ipBlockPeers(cidrs []string) []networkingv1.NetworkPolicyPeer {
+	peers := make([]networkingv1.NetworkPolicyPeer, 0, len(cidrs))
+	for _, c := range cidrs {
+		peers = append(peers, networkingv1.NetworkPolicyPeer{
+			IPBlock: &networkingv1.IPBlock{CIDR: c},
+		})
+	}
+	return peers
 }
 
 // reconcileNetworkPolicies enforces the isolation NetworkPolicy by reconciling
 // its SPEC, not merely its existence. It returns the operation performed so the
 // caller can surface a drift correction (an NP widened out-of-band is reverted).
-func (r *RANSecurityPolicyReconciler) reconcileNetworkPolicies(ctx context.Context, policy *ranv1alpha1.RANSecurityPolicy) (controllerutil.OperationResult, error) {
+func (r *RANSecurityPolicyReconciler) reconcileNetworkPolicies(ctx context.Context, policy *ranv1alpha1.RANSecurityPolicy, peers fronthaulPeers) (controllerutil.OperationResult, error) {
 	np := &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      policy.Name + "-fronthaul-isolation",
@@ -291,7 +393,7 @@ func (r *RANSecurityPolicyReconciler) reconcileNetworkPolicies(ctx context.Conte
 		np.Labels["app.kubernetes.io/managed-by"] = "wavekube"
 		np.Labels["ran.wavekube.io/policy"] = policy.Name
 		// Restore the required spec — this is what reverts any out-of-band widening.
-		np.Spec = desiredFronthaulPolicySpec()
+		np.Spec = desiredFronthaulPolicySpec(peers)
 		return ctrl.SetControllerReference(policy, np, r.Scheme)
 	})
 }
