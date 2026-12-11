@@ -187,16 +187,13 @@ func (r *RANSecurityPolicyReconciler) auditGNodeB(gnb *ranv1alpha1.GNodeB, polic
 	// field like GPUStatus/Metrics (which need DCGM/KPM telemetry that does not exist yet).
 	detectedAt := time.Now().UTC().Format(time.RFC3339)
 
-	// Check image against allowed registries
+	// Check image against allowed registries. Shares imageFromAllowedRegistry
+	// with the GNodeB controller: this site used strings.HasPrefix and that one
+	// used a manual slice compare, so the two disagreed about what "allowed"
+	// meant. Both were prefix matches that ignored the path boundary, which let
+	// "nvcr.io" admit "nvcr.io.attacker.example/..." -- see the helper.
 	if len(policy.Spec.AllowedRegistries) > 0 {
-		allowed := false
-		for _, reg := range policy.Spec.AllowedRegistries {
-			if strings.HasPrefix(gnb.Spec.Image, reg) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
+		if !imageFromAllowedRegistry(gnb.Spec.Image, policy.Spec.AllowedRegistries) {
 			violations = append(violations, ranv1alpha1.SecurityViolation{
 				GNodeBName: gnb.Name,
 				Rule:       "AllowedRegistries",

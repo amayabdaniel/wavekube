@@ -65,13 +65,58 @@ client-driven allocation path.
 fix for **GO-2026-5970**; bumped to v0.39.0. The `go` directive was `1.22.0`
 (four minor versions behind aerial's 1.26.1), which can silently miss toolchain-
 level hardening — raised to `1.26.1`. Both verified: build + controller tests
-green, x/text is indirect so no API surface change. **Still open (documented):**
-the manager image is `:latest` (`values.yaml`) — floating, not digest-pinned;
-recommend a pinned tag/digest. CR-supplied workload images (`gnb.Spec.Image`,
-`pipeline.Spec.Image`) are used verbatim and the allowed-registry check is
-**prefix-match, log-only and non-blocking** (`gnodeb_controller.go`) — a
-disallowed-registry image is still deployed. Recommend making the registry check
-blocking (fail the reconcile / set a NotReady condition) and requiring digests.
+green, x/text is indirect so no API surface change.
+
+**The registry check — FIXED 2026-12-11.** This section read: the
+allowed-registry check is "prefix-match, log-only and non-blocking
+(`gnodeb_controller.go`) — a disallowed-registry image is still deployed".
+Both halves were accurate, and worth separating because they had different
+causes:
+
+- *Non-blocking.* `checkSecurityPolicy` was never wrong — it returned an
+  error, and a unit test
+  (`TestGNodeB_checkSecurityPolicy_EnforcesAllowedRegistries`) asserted that it
+  did. The caller was the defect: `if err := ...; err != nil { logger.Error(...) }`
+  and nothing else. Worse, that block sat BELOW `reconcileDeployment` and
+  `reconcileService`, so the refused image was deployed first and complained
+  about second. A unit test on the predicate cannot see either half.
+  The check now runs before any workload is created, and a violation refuses
+  the reconcile: no Deployment, `Phase=Rejected`, `Ready=False` with reason
+  `SecurityPolicyViolation` naming the image, and **no requeue** — retrying
+  cannot change the answer, only an operator edit can, and that triggers a
+  fresh reconcile anyway. A *missing* policy object is handled as the opposite
+  case: transient (a GitOps apply-ordering race, and nothing here watches
+  RANSecurityPolicy), so it requeues — but still does not deploy, because a
+  policy that cannot be evaluated is not a policy that passed.
+- *Prefix-match.* The two call sites spelled the prefix differently — the
+  GNodeB controller used `image[:len(reg)] == reg`, the security controller
+  `strings.HasPrefix` — and neither respected the structure of an image
+  reference. Allowing `nvcr.io` also allowed
+  `nvcr.io.attacker.example/aerial:latest`, a domain anyone can register;
+  allowing `nvcr.io/nvidia` also allowed `nvcr.io/nvidia-evil/payload`. A
+  trailing slash in the policy value closed the second case **by accident**, so
+  `nvcr.io/nvidia/` was safe and `nvcr.io/nvidia` was not — an undocumented
+  difference between two spellings of one intention. Both sites now share
+  `imageFromAllowedRegistry`, which anchors the match at a path boundary and
+  refuses a blank allowlist entry (an empty string is a prefix of every image).
+
+Red-verified by five isolated mutations: the violation swallowed back into a
+log line, the check moved back below the deployment, the boundary match
+reverted to `HasPrefix`, a blank allowlist entry treated as a wildcard, and the
+missing-policy path failing open.
+
+**Residual, deliberately not taken.** A GNodeB that was already running when
+the policy changed keeps its existing Deployment: this stops updating it and
+reports NotReady, but does not delete it. Deleting a live cell because a policy
+was edited is a bigger call and belongs with the RAN topology review that
+NET_ADMIN/hostNetwork is deferred to in 8.
+
+**Still open (documented):** the manager image is `:latest` (`values.yaml`) —
+floating, not digest-pinned; recommend a pinned tag/digest, resolved against
+the registry's manifest *list* rather than a per-arch manifest. CR-supplied
+workload images are still used verbatim once their registry is allowed;
+requiring digests on `gnb.Spec.Image` / `pipeline.Spec.Image` remains
+recommended and is a separate change from allowing the registry at all.
 
 ## 6 — Data exposure — NOT EXPOSED
 

@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -19,6 +21,12 @@ import (
 
 	ranv1alpha1 "github.com/amayabdaniel/wavekube/api/v1alpha1"
 )
+
+// policyRetryInterval is how long to wait before re-evaluating a GNodeB whose
+// referenced RANSecurityPolicy does not exist yet. Nothing in this controller
+// watches RANSecurityPolicy, so without a requeue a GNodeB applied before its
+// policy would stall indefinitely.
+const policyRetryInterval = 30 * time.Second
 
 // GNodeBReconciler reconciles a GNodeB object.
 type GNodeBReconciler struct {
@@ -55,6 +63,72 @@ func (r *GNodeBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 	}
 
+	// Security policy BEFORE the workload, not after.
+	//
+	// This block used to sit below reconcileDeployment and reconcileService, and
+	// its only action on failure was logger.Error. So an image from a registry
+	// the operator's RANSecurityPolicy did not allow was deployed first and
+	// complained about second: by the time the check ran, the Deployment existed
+	// and the pod was being scheduled. checkSecurityPolicy itself was correct and
+	// had a passing unit test; what was missing was any consumer acting on its
+	// answer. docs/SECURITY_REVIEW_2026-09.md 5 recorded it as "log-only and
+	// non-blocking -- a disallowed-registry image is still deployed".
+	//
+	// A violation and a failure to EVALUATE the policy are handled differently on
+	// purpose:
+	//
+	//   - Violation: the spec is refused. No workload is created or updated, the
+	//     phase and the Ready condition say why, and the reconcile does NOT
+	//     requeue -- retrying cannot change the answer, only an operator editing
+	//     the spec or the policy can, and either edit triggers a fresh reconcile.
+	//   - Policy object not found: transient, and a normal GitOps apply ordering
+	//     race (nothing here watches RANSecurityPolicy, so a plain return would
+	//     stall until something else touched this GNodeB). Requeued.
+	//
+	// Residual, deliberately not taken here: a GNodeB that was already running
+	// when the policy changed keeps its existing Deployment. This stops updating
+	// it and reports NotReady; deleting a live cell because a policy was edited
+	// is a bigger call than this fix, and belongs with the RAN topology review
+	// that the same security doc defers NET_ADMIN/hostNetwork to.
+	if gnb.Spec.SecurityPolicyRef != "" {
+		if err := r.checkSecurityPolicy(ctx, gnb); err != nil {
+			var violation *PolicyViolationError
+			switch {
+			case goerrors.As(err, &violation):
+				logger.Error(err, "Refusing to reconcile workload: security policy violation",
+					"rule", violation.Rule)
+				gnb.Status.Phase = "Rejected"
+				setCondition(&gnb.Status.Conditions, metav1.Condition{
+					Type:    "Ready",
+					Status:  metav1.ConditionFalse,
+					Reason:  "SecurityPolicyViolation",
+					Message: violation.Message,
+				})
+				if err := r.Status().Update(ctx, gnb); err != nil {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{}, nil
+			case errors.IsNotFound(err):
+				logger.Info("Referenced RANSecurityPolicy not found yet; requeueing",
+					"policy", gnb.Spec.SecurityPolicyRef)
+				gnb.Status.Phase = "Pending"
+				setCondition(&gnb.Status.Conditions, metav1.Condition{
+					Type:   "Ready",
+					Status: metav1.ConditionFalse,
+					Reason: "SecurityPolicyNotFound",
+					Message: fmt.Sprintf("RANSecurityPolicy %q does not exist yet; not deploying until it can be evaluated",
+						gnb.Spec.SecurityPolicyRef),
+				})
+				if err := r.Status().Update(ctx, gnb); err != nil {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{RequeueAfter: policyRetryInterval}, nil
+			default:
+				return ctrl.Result{}, err
+			}
+		}
+	}
+
 	// Reconcile the Deployment for this GNodeB
 	deploy, err := r.reconcileDeployment(ctx, gnb)
 	if err != nil {
@@ -66,13 +140,6 @@ func (r *GNodeBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// Reconcile the metrics Service
 	if err := r.reconcileService(ctx, gnb); err != nil {
 		return ctrl.Result{}, err
-	}
-
-	// Check security policy if referenced
-	if gnb.Spec.SecurityPolicyRef != "" {
-		if err := r.checkSecurityPolicy(ctx, gnb); err != nil {
-			logger.Error(err, "Security policy check failed")
-		}
 	}
 
 	// Reflect the Deployment's ACTUAL readiness rather than reporting Running the
@@ -315,17 +382,17 @@ func (r *GNodeBReconciler) checkSecurityPolicy(ctx context.Context, gnb *ranv1al
 		return err
 	}
 
-	// Validate image against allowed registries
+	// Validate image against allowed registries. The violation is returned as a
+	// *PolicyViolationError so Reconcile can tell it apart from a failure to
+	// EVALUATE the policy (missing object, apiserver error), which needs the
+	// opposite handling -- see the call site.
 	if len(policy.Spec.AllowedRegistries) > 0 {
-		allowed := false
-		for _, reg := range policy.Spec.AllowedRegistries {
-			if len(gnb.Spec.Image) >= len(reg) && gnb.Spec.Image[:len(reg)] == reg {
-				allowed = true
-				break
+		if !imageFromAllowedRegistry(gnb.Spec.Image, policy.Spec.AllowedRegistries) {
+			return &PolicyViolationError{
+				Rule: "AllowedRegistries",
+				Message: fmt.Sprintf("image %q is not from an allowed registry (policy %q allows %v)",
+					gnb.Spec.Image, gnb.Spec.SecurityPolicyRef, policy.Spec.AllowedRegistries),
 			}
-		}
-		if !allowed {
-			return fmt.Errorf("image %s not from allowed registry", gnb.Spec.Image)
 		}
 	}
 
