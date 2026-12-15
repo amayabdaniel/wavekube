@@ -1,4 +1,4 @@
-FROM golang:1.26.1@sha256:cd78d88e00afadbedd272f977d375a6247455f3a4b1178f8ae8bbcb201743a8a AS builder
+FROM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS builder
 # TARGETARCH is provided automatically by BuildKit (e.g. amd64, arm64).
 # With no default, a frontend that does not inject it (a non-BuildKit
 # `docker build`) leaves GOARCH empty and `go build` targets the host
