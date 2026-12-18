@@ -1,5 +1,4 @@
 IMG ?= ghcr.io/amayabdaniel/wavekube:latest
-ENVTEST_K8S_VERSION = 1.30.0
 
 .PHONY: all
 all: test build
@@ -22,20 +21,39 @@ docker-push:
 	docker push $(IMG)
 
 ## Test
+#
+# `go test <pattern>` exits 0 when the pattern matches no packages, printing
+# only "no packages to test". test-integration and test-e2e both pointed at
+# directories that hold no Go files -- test/ is not even tracked, so a fresh
+# clone does not have it -- and so both reported a pass for zero tests, as did
+# the CI e2e job, which stands up a kind cluster before calling one of them.
+# hack/require-suite.sh refuses instead; ALLOW_ABSENT_SUITE=1 downgrades the
+# refusal to a warning for anyone who needs the old behaviour.
+#
+# test-unit carried `-run TestGNodeB`, which matched 8 of the 48 test functions
+# in ./internal/controller and none of the 3 in ./internal/buildpin -- 8 of 51
+# under a target the README called "Unit tests". The filtered run is still here
+# as test-gnodeb, under a name that says what it filters to.
 .PHONY: test
 test:
 	go test ./... -coverprofile cover.out
 
 .PHONY: test-unit
 test-unit:
+	go test ./api/... ./internal/... -v
+
+.PHONY: test-gnodeb
+test-gnodeb:
 	go test ./internal/controller/... -v -run TestGNodeB
 
 .PHONY: test-integration
 test-integration:
+	./hack/require-suite.sh ./test/integration integration "The suite was never written; nothing in this repository sets up envtest either (the ENVTEST_K8S_VERSION variable that implied it had no consumer and is gone)."
 	go test ./test/integration/... -v -tags=integration
 
 .PHONY: test-e2e
 test-e2e:
+	./hack/require-suite.sh ./test/e2e e2e "The suite was never written. kind-setup stands up a cluster and the CI e2e job stands up another, both for a target that runs nothing -- removing that job is a .github change and is yours to make."
 	go test ./test/e2e/... -v -tags=e2e -timeout 10m
 
 ## Install/Deploy
