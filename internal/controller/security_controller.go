@@ -286,7 +286,20 @@ func unenforceableControls(spec ranv1alpha1.RANSecurityPolicySpec) []string {
 	if spec.ImageScanningEnabled {
 		out = append(out, "imageScanningEnabled")
 	}
-	if spec.MaxCVSSScore > 0 {
+	// A CVSS ceiling is unenforceable at EVERY value, 0 included: there is no
+	// scanner here to compare a score against. The predicate used to be
+	// `spec.MaxCVSSScore > 0`, which excluded exactly one value — 0, the
+	// strictest ceiling an operator can ask for ("admit nothing carrying a
+	// scored vulnerability") — so the tightest setting the API accepts was the
+	// one setting this list could not see, and a policy carrying it read back as
+	// fully applied. The fix is the field's TYPE, not a wider comparison:
+	// *float64 separates "no ceiling requested" (nil) from "a ceiling of 0"
+	// (non-nil), which `>= 0` could not, since it would have made every
+	// zero-valued struct request a ceiling. In a live cluster the CRD default
+	// fills 7.0, so this fires for every policy that reaches the API server —
+	// accurate, because this controller enforces networkIsolation and
+	// runtimeMonitoring and nothing else.
+	if spec.MaxCVSSScore != nil {
 		out = append(out, "maxCVSSScore")
 	}
 	if spec.SeccompProfile != "" {

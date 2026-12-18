@@ -127,7 +127,10 @@ func TestCollectFronthaulPeers_Modes(t *testing.T) {
 			if got.Mode != tc.wantMode {
 				t.Fatalf("mode = %v, want %v (cidrs %v)", got.Mode, tc.wantMode, got.CIDRs)
 			}
-			if !reflect.DeepEqual(got.CIDRs, tc.wantCIDRs) && !(len(got.CIDRs) == 0 && len(tc.wantCIDRs) == 0) {
+			// Both-empty is a match: a nil slice and an empty one are the same
+			// "no peers" here, and reflect.DeepEqual says they differ.
+			bothEmpty := len(got.CIDRs) == 0 && len(tc.wantCIDRs) == 0
+			if !bothEmpty && !reflect.DeepEqual(got.CIDRs, tc.wantCIDRs) {
 				t.Fatalf("cidrs = %v, want %v", got.CIDRs, tc.wantCIDRs)
 			}
 		})

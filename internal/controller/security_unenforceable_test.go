@@ -134,11 +134,19 @@ func TestUnenforceableControls(t *testing.T) {
 			NetworkIsolation: true, RuntimeMonitoring: true, AllowedRegistries: []string{"nvcr.io/"},
 		}, nil},
 		{"image scanning", ranv1alpha1.RANSecurityPolicySpec{ImageScanningEnabled: true}, []string{"imageScanningEnabled"}},
-		{"cvss threshold", ranv1alpha1.RANSecurityPolicySpec{MaxCVSSScore: 7.0}, []string{"maxCVSSScore"}},
+		{"cvss threshold", ranv1alpha1.RANSecurityPolicySpec{MaxCVSSScore: cvss(7.0)}, []string{"maxCVSSScore"}},
+		// 0 is the strictest ceiling the API accepts and was the one value the
+		// old `MaxCVSSScore > 0` predicate could not see: a policy carrying it
+		// reported Enforced=True/ControlsApplied with no scanner behind it.
+		{"cvss ceiling of zero", ranv1alpha1.RANSecurityPolicySpec{MaxCVSSScore: cvss(0)}, []string{"maxCVSSScore"}},
+		// Paired deliberately-green sibling: nil is "no ceiling requested", and
+		// must stay unreported, or the fix would just be a predicate that always
+		// fires. This row is what makes the row above a catch and not a constant.
+		{"cvss ceiling absent", ranv1alpha1.RANSecurityPolicySpec{MaxCVSSScore: nil}, nil},
 		{"seccomp", ranv1alpha1.RANSecurityPolicySpec{SeccompProfile: "runtime/default"}, []string{"seccompProfile"}},
 		{"fronthaul encryption", ranv1alpha1.RANSecurityPolicySpec{EncryptFronthaul: true}, []string{"encryptFronthaul"}},
 		{"all four", ranv1alpha1.RANSecurityPolicySpec{
-			ImageScanningEnabled: true, MaxCVSSScore: 1, SeccompProfile: "x", EncryptFronthaul: true,
+			ImageScanningEnabled: true, MaxCVSSScore: cvss(1), SeccompProfile: "x", EncryptFronthaul: true,
 		}, []string{"imageScanningEnabled", "maxCVSSScore", "seccompProfile", "encryptFronthaul"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -165,7 +173,7 @@ func TestRANSecurityPolicySpec_EveryFieldIsClassified(t *testing.T) {
 	// rather than by trusting this list.
 	reported := map[string]ranv1alpha1.RANSecurityPolicySpec{
 		"ImageScanningEnabled": {ImageScanningEnabled: true},
-		"MaxCVSSScore":         {MaxCVSSScore: 1},
+		"MaxCVSSScore":         {MaxCVSSScore: cvss(1)},
 		"SeccompProfile":       {SeccompProfile: "x"},
 		"EncryptFronthaul":     {EncryptFronthaul: true},
 	}
@@ -190,3 +198,8 @@ func TestRANSecurityPolicySpec_EveryFieldIsClassified(t *testing.T) {
 		}
 	}
 }
+
+// cvss builds a *float64 for RANSecurityPolicySpec.MaxCVSSScore. The field is a
+// pointer so that a ceiling of 0 is distinguishable from an unpopulated spec;
+// see the type's comment and unenforceableControls.
+func cvss(v float64) *float64 { return &v }

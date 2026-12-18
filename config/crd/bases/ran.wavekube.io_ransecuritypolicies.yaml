@@ -38,6 +38,11 @@ spec:
                   type: boolean
                   default: true
                 maxCVSSScore:
+                  description: |-
+                    MaxCVSSScore is the maximum allowed CVSS score for vulnerabilities.
+                    A ceiling of 0 is valid and is the strictest setting: admit nothing
+                    carrying a scored vulnerability. Omitting the field is not the same as
+                    setting it to 0 — an omitted field takes the default below.
                   type: number
                   default: 7.0
                 seccompProfile:
