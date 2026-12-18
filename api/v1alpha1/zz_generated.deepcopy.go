@@ -296,6 +296,11 @@ func (in *RANSecurityPolicyList) DeepCopyObject() runtime.Object {
 
 func (in *RANSecurityPolicySpec) DeepCopyInto(out *RANSecurityPolicySpec) {
 	*out = *in
+	if in.MaxCVSSScore != nil {
+		in, out := &in.MaxCVSSScore, &out.MaxCVSSScore
+		*out = new(float64)
+		**out = **in
+	}
 	if in.AllowedRegistries != nil {
 		in, out := &in.AllowedRegistries, &out.AllowedRegistries
 		*out = make([]string, len(*in))

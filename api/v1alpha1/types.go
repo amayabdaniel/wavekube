@@ -14,7 +14,8 @@ type GNodeBSpec struct {
 
 	// Replicas is the number of gNodeB instances.
 	// +kubebuilder:default=1
-	Replicas int32 `json:"replicas,omitempty"`
+	// +optional
+	Replicas int32 `json:"replicas"`
 
 	// GPUResources specifies GPU requirements per instance.
 	GPUResources GPUResourceSpec `json:"gpuResources"`
@@ -33,7 +34,8 @@ type GNodeBSpec struct {
 type GPUResourceSpec struct {
 	// Count is the number of GPUs required.
 	// +kubebuilder:default=1
-	Count int32 `json:"count,omitempty"`
+	// +optional
+	Count int32 `json:"count"`
 
 	// Type is the GPU model (e.g., "A100", "H100", "L4").
 	// +optional
@@ -41,7 +43,8 @@ type GPUResourceSpec struct {
 
 	// EnableRDMA enables GPUDirect RDMA for fronthaul.
 	// +kubebuilder:default=false
-	EnableRDMA bool `json:"enableRDMA,omitempty"`
+	// +optional
+	EnableRDMA bool `json:"enableRDMA"`
 }
 
 type PHYConfig struct {
@@ -58,7 +61,8 @@ type PHYConfig struct {
 
 	// MaxUEs is the maximum number of concurrent UEs.
 	// +kubebuilder:default=32
-	MaxUEs int32 `json:"maxUEs,omitempty"`
+	// +optional
+	MaxUEs int32 `json:"maxUEs"`
 }
 
 type NetworkConfig struct {
@@ -191,11 +195,16 @@ type RANPipelineList struct {
 type RANSecurityPolicySpec struct {
 	// ImageScanningEnabled enables container image vulnerability scanning.
 	// +kubebuilder:default=true
-	ImageScanningEnabled bool `json:"imageScanningEnabled,omitempty"`
+	// +optional
+	ImageScanningEnabled bool `json:"imageScanningEnabled"`
 
 	// MaxCVSSScore is the maximum allowed CVSS score for vulnerabilities.
+	// A ceiling of 0 is valid and is the strictest setting: admit nothing
+	// carrying a scored vulnerability. Omitting the field is not the same as
+	// setting it to 0 — an omitted field takes the default below.
 	// +kubebuilder:default=7.0
-	MaxCVSSScore float64 `json:"maxCVSSScore,omitempty"`
+	// +optional
+	MaxCVSSScore *float64 `json:"maxCVSSScore,omitempty"`
 
 	// SeccompProfile is the path to the seccomp profile for RAN containers.
 	// +optional
@@ -203,18 +212,21 @@ type RANSecurityPolicySpec struct {
 
 	// NetworkIsolation enforces network segmentation between RAN planes.
 	// +kubebuilder:default=true
-	NetworkIsolation bool `json:"networkIsolation,omitempty"`
+	// +optional
+	NetworkIsolation bool `json:"networkIsolation"`
 
 	// RuntimeMonitoring enables Falco-based runtime anomaly detection.
 	// +kubebuilder:default=true
-	RuntimeMonitoring bool `json:"runtimeMonitoring,omitempty"`
+	// +optional
+	RuntimeMonitoring bool `json:"runtimeMonitoring"`
 
 	// AllowedRegistries restricts container images to trusted registries.
 	AllowedRegistries []string `json:"allowedRegistries,omitempty"`
 
 	// EncryptFronthaul enables eCPRI encryption on the fronthaul interface.
 	// +kubebuilder:default=false
-	EncryptFronthaul bool `json:"encryptFronthaul,omitempty"`
+	// +optional
+	EncryptFronthaul bool `json:"encryptFronthaul"`
 }
 
 type RANSecurityPolicyStatus struct {

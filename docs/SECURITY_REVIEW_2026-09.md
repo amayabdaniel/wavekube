@@ -139,6 +139,50 @@ own controllers create the pods), `events` create/patch (no EventRecorder), and
 `delete` on services/configmaps (only ever Created/CreateOrUpdated). All removed;
 least privilege verified via `helm template`.
 
+**Fronthaul NetworkPolicy peers — FIXED**.
+The rules specified only `Ports` with no `From`/`To`, which in NetworkPolicy
+semantics means **all sources/destinations** on those ports, while the CR's
+`midhaulCIDR`/`backhaulCIDR` fields were served by the CRD, set in the sample, and
+read by **no production code** — a declared control with no call site.
+
+`collectFronthaulPeers` now resolves those fields across every GNodeB in the
+namespace (the NP selects `app.kubernetes.io/name=gnodeb` with no per-policy label,
+so the peer set must cover every pod the policy governs) and
+`desiredFronthaulPolicySpec` turns them into `ipBlock` peers on both the 44000/UDP
+ingress and egress rules.
+
+The reason this was not a one-line change is the empty case. An empty peer list is
+*not* "deny" in NetworkPolicy — a rule with ports and no peers allows everyone — so
+"no CIDR declared" and "CIDRs declared, none parseable" had to stop being the same
+state, or a typo in `midhaulCIDR` would have produced the widest policy the API can
+express while looking deliberate in `kubectl get netpol -o yaml`. Three explicit
+modes:
+
+| mode | when | 44000/UDP |
+| --- | --- | --- |
+| unrestricted | no GNodeB declares a CIDR | all sources — unchanged pre-existing behaviour, so an upgrade cannot start dropping eCPRI from an O-RU that never declared one |
+| restricted | ≥1 CIDR parses | the declared `ipBlock`s only, ingress and egress |
+| denied | CIDRs declared, none parse | rule omitted entirely — denied, never widened; DNS egress survives so the pod can still report why it is unhealthy |
+
+Supporting decisions: CIDRs are canonicalised through `net.ParseCIDR` (so a host
+address written with a prefix is masked to its network and duplicates across
+GNodeBs collapse) and sorted, because an order that follows the GNodeB list would
+make `CreateOrUpdate` report `DriftCorrected` on every reconcile. A bare address
+with no prefix is **not** guessed at as `/32`; it is reported. An unparseable value
+raises a `Critical` `NetworkCIDR` violation naming the field and the raw value —
+without it the only symptom of a typo is a network that silently stopped working.
+`0.0.0.0/0` parses and restricts nothing, so it is honoured as explicit intent and
+raises a `Warning`. The audit is gated on `networkIsolation`: the fields feed
+nothing without it, and a violation about an unread field is noise.
+
+The peer mode rides on the `NetworkPolicyReconciled` condition message, because the
+NetworkPolicy alone cannot distinguish an absent `from` list from an omitted rule —
+both are silences and only one means "your CIDRs did not parse".
+
+Restricting 9090/TCP metrics ingress to the monitoring namespace is **still open**:
+it needs a namespace selector the CRD has no field for, and wiring it to a
+hardcoded `monitoring` label would be a guess about the operator's cluster.
+
 **Still open (documented):**
 - **Created GNodeB workload adds `NET_ADMIN` + sets `hostNetwork` from
   `GPUResources.EnableRDMA`** (the sample enables it), a real node-network
@@ -148,19 +192,13 @@ least privilege verified via `helm template`.
   RuntimeDefault` — a safe hardening to add. The manager Deployment sets
   `runAsNonRoot`/`drop ALL`/`no-privilege-escalation` but lacks
   `readOnlyRootFilesystem` and `seccompProfile`.
-- **Fronthaul NetworkPolicy has empty peers**: `desiredFronthaulPolicySpec` rules
-  specify only `Ports` with no `From`/`To`, which in NetworkPolicy semantics means
-  **all sources/destinations** on those ports (44000/UDP eCPRI, 9090/TCP metrics
-  ingress; 53/UDP + 44000/UDP egress). The CR already declares `midhaulCIDR`/
-  `backhaulCIDR` fields that are **currently unused** — the design-intended fix is
-  to wire those CIDRs into ingress `ipBlock` peers (and restrict 9090 to the
-  monitoring namespace). Not done blind this pass because over-restricting the
-  fronthaul peer could break real eCPRI traffic from an external/hostNetwork O-RU;
-  it needs validation against the actual fronthaul topology.
 
 **Fronts fixed: 1 (metrics loopback `b823d17`), 5 (supply chain `ecaddfc`), 8
-(RBAC least-privilege `781a5f5`). Deferred with reasons: the workload
-securityContext / NetworkPolicy-peer items under 8 — each a functional trade-off
-(RDMA capabilities, fronthaul reach) that must be validated against the RAN
-topology rather than removed blind; and scrape-time metrics authz, which waits on
-Prometheus actually being wired (see vector 1).**
+(RBAC least-privilege `781a5f5`, fronthaul NetworkPolicy peers — see above).
+Deferred with reasons: the workload securityContext items under 8 (`NET_ADMIN` /
+`hostNetwork` are a functional trade-off against RDMA fronthaul and must be
+validated against the RAN topology rather than removed blind; `seccompProfile` and
+`readOnlyRootFilesystem` are safe additions and remain the next item here),
+9090/TCP metrics-ingress scoping (no CRD field for the monitoring namespace), and
+scrape-time metrics authz, which waits on Prometheus actually being wired (see
+vector 1).**
